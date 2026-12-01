@@ -4,16 +4,30 @@ import { Bell, BellOff, CalendarClock, Check, ChevronLeft, ChevronRight, Clock3,
 import Medal from './components/Medal.jsx'
 import Penguin from './components/Penguin.jsx'
 import { exercises, pickExercises, zones } from './data/exercises.js'
+import { cloudConfigured, supabase } from './lib/supabase.js'
 import { isSoundEnabled, playHourReminder, playSessionComplete, playStepChange, setSoundEnabled } from './utils/sound.js'
 import './App.css'
 import './visual-refresh.css'
+import './cloud.css'
 
 const STORAGE_KEY = 'movement-hour-state'
 const today = () => new Date().toLocaleDateString('sv-SE')
-const freshState = () => ({ date: today(), counts: {}, sessions: 0, lastZones: [], reminders: true, startHour: 10, endHour: 21, interval: 60, nextAt: Date.now() + 60 * 60 * 1000 })
-function readState() {
-  try { const saved = JSON.parse(localStorage.getItem(STORAGE_KEY)); return saved?.date === today() ? { ...freshState(), ...saved } : freshState() } catch { return freshState() }
+const freshState = () => ({ date: today(), counts: {}, sessions: 0, lastZones: [], streakCount: 0, lastActiveDate: null, achievements: [], reminders: true, startHour: 10, endHour: 21, interval: 60, nextAt: Date.now() + 60 * 60 * 1000 })
+function resetDailyState(previous) {
+  return { ...previous, date: today(), counts: {}, sessions: 0, lastZones: [], nextAt: Date.now() + previous.interval * 60 * 1000 }
 }
+function readState() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY))
+    if (!saved) return freshState()
+    return saved.date === today()
+      ? { ...freshState(), ...saved, streakCount: saved.streakCount || 0, lastActiveDate: saved.lastActiveDate || null, achievements: saved.achievements || [] }
+      : resetDailyState({ ...freshState(), ...saved, streakCount: saved.streakCount || 0, lastActiveDate: saved.lastActiveDate || null, achievements: saved.achievements || [] })
+  } catch { return freshState() }
+}
+const yesterday = (date) => { const value = new Date(`${date}T12:00:00`); value.setDate(value.getDate() - 1); return value.toLocaleDateString('sv-SE') }
+const mergeCounts = (first = {}, second = {}) => Object.fromEntries(zones.map(({ id }) => [id, Math.max(Number(first[id]) || 0, Number(second[id]) || 0)]).filter(([, count]) => count > 0))
+const mergeAchievements = (...lists) => [...new Set(lists.flatMap((list) => Array.isArray(list) ? list : []))]
 const formatTime = (seconds) => `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`
 const warmupWord = (count) => count % 10 === 1 && count % 100 !== 11 ? 'разминка' : count % 10 >= 2 && count % 10 <= 4 && (count % 100 < 12 || count % 100 > 14) ? 'разминки' : 'разминок'
 
@@ -93,9 +107,102 @@ function App() {
   const [now, setNow] = useState(Date.now())
   const [allDoneAtStart, setAllDoneAtStart] = useState(false)
   const [soundOn, setSoundOn] = useState(isSoundEnabled)
+  const [cloudStatus, setCloudStatus] = useState(cloudConfigured ? 'connecting' : 'local')
+  const [cloudUser, setCloudUser] = useState(null)
+  const [cloudMessage, setCloudMessage] = useState('')
+  const [cloudModal, setCloudModal] = useState(false)
+  const [cloudEmail, setCloudEmail] = useState('')
+  const [emailMode, setEmailMode] = useState('link')
+  const [emailBusy, setEmailBusy] = useState(false)
+  const loadedCloudUser = useRef(null)
   const latest = useRef({})
   const activeWindow = isActiveWindow(now, data.startHour, data.endHour)
   useEffect(() => { localStorage.setItem(STORAGE_KEY, JSON.stringify(data)) }, [data])
+  useEffect(() => {
+    if (!supabase) return undefined
+    let active = true
+    let booting = true
+
+    async function loadProgress(userId) {
+      if (!active || loadedCloudUser.current === userId) return
+      setCloudStatus('loading')
+      const { data: row, error } = await supabase.from('user_progress').select('user_id, streak_count, last_active_date, completed_zones, achievements').eq('user_id', userId).maybeSingle()
+      if (!active) return
+      if (error) {
+        setCloudStatus('error')
+        setCloudMessage('Не удалось загрузить прогресс. Проверь таблицу user_progress и политики доступа.')
+        loadedCloudUser.current = userId
+        return
+      }
+      if (row) {
+        const cloudCounts = row.last_active_date === today() ? row.completed_zones || {} : {}
+        setData((prev) => ({
+          ...prev,
+          counts: mergeCounts(prev.date === today() ? prev.counts : {}, cloudCounts),
+          streakCount: Math.max(prev.streakCount || 0, Number(row.streak_count) || 0),
+          lastActiveDate: [prev.lastActiveDate, row.last_active_date].filter(Boolean).sort().at(-1) || null,
+          achievements: mergeAchievements(prev.achievements, row.achievements),
+        }))
+      }
+      loadedCloudUser.current = userId
+      setCloudStatus('ready')
+      setCloudMessage('')
+    }
+
+    async function startAuth() {
+      try {
+        const { data: sessionData, error: sessionError } = await supabase.auth.getSession()
+        if (sessionError) throw sessionError
+        let session = sessionData.session
+        if (!session) {
+          const { data: authData, error } = await supabase.auth.signInAnonymously()
+          if (error) throw error
+          session = authData.session
+        }
+        if (!active || !session?.user) return
+        setCloudUser(session.user)
+        await loadProgress(session.user.id)
+      } catch (error) {
+        if (!active) return
+        setCloudStatus('error')
+        setCloudMessage(error.message || 'Не удалось подключиться к облаку. Прогресс останется на устройстве.')
+      } finally {
+        booting = false
+      }
+    }
+
+    const { data: authListener } = supabase.auth.onAuthStateChange((event, session) => {
+      if (booting || !active) return
+      if (!session?.user) {
+        setCloudUser(null)
+        setCloudStatus('error')
+        return
+      }
+      setCloudUser(session.user)
+      if (event === 'SIGNED_IN' && loadedCloudUser.current !== session.user.id) {
+        loadedCloudUser.current = null
+        void loadProgress(session.user.id)
+      }
+    })
+    void startAuth()
+    return () => { active = false; authListener.subscription.unsubscribe() }
+  }, [])
+  useEffect(() => {
+    if (!supabase || cloudStatus !== 'ready' || !cloudUser?.id) return
+    const row = {
+      user_id: cloudUser.id,
+      streak_count: data.streakCount || 0,
+      last_active_date: data.lastActiveDate,
+      completed_zones: data.date === today() ? data.counts : {},
+      achievements: data.achievements || [],
+    }
+    supabase.from('user_progress').upsert(row, { onConflict: 'user_id' }).then(({ error }) => {
+      if (error) {
+        setCloudStatus('error')
+        setCloudMessage('Не удалось сохранить прогресс. Проверь таблицу user_progress и политики доступа.')
+      }
+    })
+  }, [data, cloudStatus, cloudUser])
   // Свежие значения для колбэков таймеров: сами интервалы при этом не пересоздаются.
   useEffect(() => { latest.current = { data, screen, session, remaining, advanceExercise } })
   // Раз в секунду: обновляем «сейчас», сбрасываем день и напоминаем о разминке — всё в колбэке таймера.
@@ -104,7 +211,7 @@ function App() {
       const current = latest.current
       const time = Date.now()
       setNow(time)
-      if (current.data.date !== today()) { setData(freshState()); return }
+      if (current.data.date !== today()) { setData((prev) => resetDailyState(prev)); return }
       if (!current.data.reminders || current.screen === 'active' || time < current.data.nextAt || !isActiveWindow(time, current.data.startHour, current.data.endHour)) return
       notify('Пора размяться', 'Встаньте и разомните плечи.')
       playHourReminder()
@@ -152,6 +259,9 @@ function App() {
     const currentExercise = session[0]
     const nextCompletedZones = completed ? [...completedZones, currentExercise.zone] : completedZones
 
+    const newCounts = completed ? { ...data.counts, [currentExercise.zone]: (data.counts[currentExercise.zone] || 0) + 1 } : data.counts
+    const justClosedAll = completed && session.length === 1 && !allDoneAtStart && zones.every((zone) => (newCounts[zone.id] || 0) >= 1)
+
     if (completed) {
       setCompletedZones(nextCompletedZones)
       setData((prev) => ({
@@ -159,6 +269,9 @@ function App() {
         counts: { ...prev.counts, [currentExercise.zone]: (prev.counts[currentExercise.zone] || 0) + 1 },
         sessions: session.length === 1 && nextCompletedZones.length === 2 ? prev.sessions + 1 : prev.sessions,
         lastZones: session.length === 1 ? nextCompletedZones : prev.lastZones,
+        streakCount: prev.lastActiveDate === today() ? (prev.streakCount || 0) : prev.lastActiveDate === yesterday(today()) ? (prev.streakCount || 0) + 1 : 1,
+        lastActiveDate: today(),
+        achievements: justClosedAll ? mergeAchievements(prev.achievements, [`golden-day-${today()}`]) : prev.achievements || [],
         nextAt: session.length === 1 ? Date.now() + prev.interval * 60 * 1000 : prev.nextAt,
       }))
     }
@@ -174,7 +287,6 @@ function App() {
       setData((prev) => ({ ...prev, lastZones: nextCompletedZones }))
     }
     if (completed) playSessionComplete()
-    const justClosedAll = completed && !allDoneAtStart && zones.every((zone) => zone.id === currentExercise.zone || (data.counts[zone.id] || 0) >= 1)
     setSession(null)
     if (justClosedAll) { setScreen('reward'); return }
     setScreen('home')
@@ -193,6 +305,27 @@ function App() {
     setToast(permission === 'granted' ? 'Напоминания включены' : 'Разрешение на уведомления не получено')
   }
   function updateData(key, value) { setData((current) => ({ ...current, [key]: value, nextAt: key === 'interval' ? Date.now() + Number(value) * 60000 : key === 'nextAt' ? value : current.nextAt })) }
+  async function submitCloudEmail(event) {
+    event.preventDefault()
+    if (!supabase) { setCloudMessage('Подключение к облаку не настроено. Проверь .env и переменные сборки GitHub Pages.'); return }
+    const email = cloudEmail.trim()
+    if (!email) { setCloudMessage('Введи адрес электронной почты.'); return }
+    setEmailBusy(true)
+    setCloudMessage('')
+    try {
+      if (emailMode === 'link') {
+        const { error } = await supabase.auth.updateUser({ email })
+        if (error) throw error
+        setCloudMessage('Письмо для подтверждения отправлено. Подтверди адрес — прогресс будет привязан к нему.')
+      } else {
+        const { error } = await supabase.auth.signInWithOtp({ email, options: { shouldCreateUser: false, emailRedirectTo: `${window.location.origin}${window.location.pathname}` } })
+        if (error) throw error
+        setCloudMessage('Ссылка для входа отправлена. Открой её на устройстве, где хочешь продолжить.')
+      }
+    } catch (error) {
+      setCloudMessage(error.message || 'Не удалось отправить письмо. Попробуй ещё раз.')
+    } finally { setEmailBusy(false) }
+  }
 
   return <main className="app-shell">
     <header className="topbar"><a className="brand" href="#home" onClick={(event) => { event.preventDefault(); setScreen('home') }}><span className="brand-mark">🐧</span><span>Движение каждый час</span></a>{import.meta.env.DEV && screen === 'home' && <button className="dev-tool-button" onClick={() => setScreen('animations')}>Все движения</button>}<div className="topbar-right"><span className="date-label"><Sun size={15}/>{dateLabel}</span><button className="icon-button" aria-label={soundOn ? 'Выключить звук' : 'Включить звук'} aria-pressed={soundOn} onClick={toggleSound}>{soundOn ? <Volume2 size={18}/> : <VolumeX size={18}/>}</button><button className="icon-button" aria-label="Уведомления" onClick={enableNotifications}>{data.reminders ? <Bell size={18}/> : <BellOff size={18}/>}</button><div className="avatar">А</div></div></header>
@@ -203,7 +336,7 @@ function App() {
 
         <section className="content-grid"><div className="card schedule-card"><div className="card-heading"><div><span className="section-kicker">НАПОМИНАНИЯ</span><h2>План на день</h2></div><span className="soft-tag"><span className="status-dot"/>{activeWindow ? 'День идёт' : 'Вне расписания'}</span></div><p className="card-subtitle">Выбери время для напоминаний.</p><div className="settings-row"><label className="time-control"><span>Начало</span><input aria-label="Начало активного окна" type="time" value={`${String(data.startHour).padStart(2, '0')}:00`} onChange={(e) => updateData('startHour', Number(e.target.value.slice(0, 2)))} /></label><span className="time-dash">—</span><label className="time-control"><span>Конец</span><input aria-label="Конец активного окна" type="time" value={`${String(data.endHour).padStart(2, '0')}:00`} onChange={(e) => updateData('endHour', Number(e.target.value.slice(0, 2)))} /></label><label className="interval-control"><span>Интервал</span><select aria-label="Интервал напоминаний" value={data.interval} onChange={(e) => updateData('interval', Number(e.target.value))}><option value="30">30 минут</option><option value="45">45 минут</option><option value="60">60 минут</option><option value="90">90 минут</option><option value="120">2 часа</option></select></label></div><div className="reminder-box"><div className="reminder-icon"><Timer size={19}/></div><div className="reminder-text"><b>{data.reminders ? (secondsUntil ? `Следующая пауза через ${Math.ceil(secondsUntil / 60)} мин` : 'Пора размяться') : 'Напоминания выключены'}</b><span>{data.reminders ? 'Если сейчас неудобно — отложи.' : 'Нажми на колокольчик, чтобы включить.'}</span></div><button className="text-button" onClick={() => updateData('nextAt', Date.now() + 15 * 60 * 1000)} disabled={!data.reminders}>Отложить 15 мин</button></div><div className="schedule-foot"><span><CalendarClock size={14}/> Напоминания работают, пока приложение открыто</span><span><Clock3 size={14}/>{data.interval} мин</span></div></div>
 
-        <div className="card today-card"><div className="card-heading"><h2>Сегодня: {data.sessions} {warmupWord(data.sessions)}</h2><button className="round-link" onClick={() => setScreen('map')} aria-label="Открыть карту"><ChevronRight size={17}/></button></div><p className="stat-caption">{data.reminders ? `Следующая пауза: ${secondsUntil ? `через ${Math.ceil(secondsUntil / 60)} мин` : 'сейчас'}` : 'Напоминания выключены'}</p><button className="map-link" onClick={() => setScreen('map')}><Footprints size={15}/> Карта тела <ChevronRight size={14}/></button></div></section>
+        <div className="card today-card"><div className="card-heading"><h2>Сегодня: {data.sessions} {warmupWord(data.sessions)}</h2><button className="round-link" onClick={() => setScreen('map')} aria-label="Открыть карту"><ChevronRight size={17}/></button></div><p className="stat-caption">{data.reminders ? `Следующая пауза: ${secondsUntil ? `через ${Math.ceil(secondsUntil / 60)} мин` : 'сейчас'}` : 'Напоминания выключены'}</p><div className="cloud-progress"><span>{cloudStatus === 'ready' ? `Облако подключено${cloudUser?.email ? ` · ${cloudUser.email}` : ''}` : cloudStatus === 'connecting' || cloudStatus === 'loading' ? 'Подключаем облако…' : cloudStatus === 'local' ? 'Прогресс сохранён на устройстве' : 'Облако пока недоступно'}</span><button className="map-link" onClick={() => { setCloudMessage(''); setCloudEmail(''); setEmailMode('link'); setCloudModal(true) }}>Сохранить прогресс в облако</button></div><button className="map-link" onClick={() => setScreen('map')}><Footprints size={15}/> Карта тела <ChevronRight size={14}/></button></div></section>
 
         <section className="bottom-note"><div className="note-icon">☁️</div><div><b>Разомнись в перерыве.</b><span>Пауза займёт три минуты.</span></div><div className="note-decoration">✧</div></section>
       </motion.div>}
@@ -242,6 +375,7 @@ function App() {
 
     <footer className="footer"><span>Движение каждый час</span><span>Разомнись и возвращайся к делам.</span></footer>
 
+    <AnimatePresence>{cloudModal && <motion.div className="modal-backdrop" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onMouseDown={(event) => { if (event.target === event.currentTarget) setCloudModal(false) }}><motion.div className="zone-modal cloud-modal" initial={{ y: 20, opacity: 0, scale: .97 }} animate={{ y: 0, opacity: 1, scale: 1 }} exit={{ y: 12, opacity: 0 }} role="dialog" aria-modal="true" aria-labelledby="cloud-modal-title"><button className="modal-close icon-button" onClick={() => setCloudModal(false)} aria-label="Закрыть"><X size={18}/></button><div className="modal-icon"><Heart size={22}/></div><span className="section-kicker">ОБЛАЧНОЕ СОХРАНЕНИЕ</span><h2 id="cloud-modal-title">{emailMode === 'link' ? 'Привязать email' : 'Войти по email'}</h2><p>{emailMode === 'link' ? 'Отправим письмо для подтверждения. После этого прогресс можно будет открыть на другом устройстве.' : 'Отправим ссылку для входа в аккаунт с сохранённой серией и наградами.'}</p><form onSubmit={submitCloudEmail}><label className="cloud-email-label" htmlFor="cloud-email">Электронная почта</label><input id="cloud-email" className="cloud-email-input" type="email" autoComplete="email" placeholder="name@example.com" value={cloudEmail} onChange={(event) => setCloudEmail(event.target.value)} required/><button className="primary-button modal-action" type="submit" disabled={emailBusy}>{emailBusy ? 'Отправляем…' : emailMode === 'link' ? 'Отправить письмо' : 'Получить ссылку для входа'}</button></form>{cloudMessage && <p className="cloud-message" role="status">{cloudMessage}</p>}<button className="cloud-mode-switch" onClick={() => { setEmailMode(emailMode === 'link' ? 'signin' : 'link'); setCloudMessage('') }}>{emailMode === 'link' ? 'Уже привязывали email? Войти по ссылке' : 'Нужно привязать текущий прогресс'}</button></motion.div></motion.div>}</AnimatePresence>
     <AnimatePresence>{selectedZone && <motion.div className="modal-backdrop" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onMouseDown={(e) => { if (e.target === e.currentTarget) setSelectedZone(null) }}><motion.div className="zone-modal" initial={{ y: 20, opacity: 0, scale: .97 }} animate={{ y: 0, opacity: 1, scale: 1 }} exit={{ y: 12, opacity: 0 }} role="dialog" aria-modal="true"><button className="modal-close icon-button" onClick={() => setSelectedZone(null)} aria-label="Закрыть"><X size={18}/></button><div className="modal-icon"><Hand size={22}/></div><span className="section-kicker">ЗОНА</span><h2>{zones.find((z) => z.id === selectedZone)?.label}</h2><p>Запустить разминку для этой зоны? Она займёт 3 минуты.</p><button className="primary-button modal-action" onClick={() => startSession(selectedZone)}><Play size={16} fill="currentColor"/> Поехали <span className="button-duration">3 мин</span></button></motion.div></motion.div>}</AnimatePresence>
     <AnimatePresence>{toast && <motion.div className="toast" initial={{ opacity: 0, y: 15 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 10 }}><Check size={16}/>{toast}</motion.div>}</AnimatePresence>
   </main>
