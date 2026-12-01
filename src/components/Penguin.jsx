@@ -56,7 +56,7 @@ const SPARKLES = [
 ]
 const sparklePath = (x, y, r) => `M${x} ${y - r}Q${x} ${y} ${x + r} ${y}Q${x} ${y} ${x} ${y + r}Q${x} ${y} ${x - r} ${y}Q${x} ${y} ${x} ${y - r}Z`
 
-export default function Penguin({ animationType = 'idle', className = '', children = null, golden = false }) {
+export default function Penguin({ animationType = 'idle', className = '', children = null, golden = false, onClick, onPointerDown }) {
   const movement = motions[animationType] || motions.idle
   const duration = movement.duration || 2.8
   const t = transition(duration)
@@ -91,8 +91,19 @@ export default function Penguin({ animationType = 'idle', className = '', childr
       className={className}
       viewBox="0 0 220 230"
       overflow="visible"
-      role="img"
+      role={onClick ? 'button' : 'img'}
+      tabIndex={onClick ? 0 : undefined}
       aria-label="Милый пингвинёнок"
+      onPointerDown={onPointerDown}
+      onClick={onClick}
+      onKeyDown={onClick ? (event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault()
+          onPointerDown?.(event)
+          onClick(event)
+        }
+      } : undefined}
+      style={onClick ? { cursor: 'pointer' } : undefined}
       animate={{ y: [0, -2, 0] }}
       transition={transition(duration)}
     >

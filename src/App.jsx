@@ -5,7 +5,7 @@ import Medal from './components/Medal.jsx'
 import Penguin from './components/Penguin.jsx'
 import { exercises, pickExercises, zones } from './data/exercises.js'
 import { cloudConfigured, supabase } from './lib/supabase.js'
-import { isSoundEnabled, playHourReminder, playSessionComplete, playStepChange, setSoundEnabled } from './utils/sound.js'
+import { isSoundEnabled, playHourReminder, playPenguinClick, playSessionComplete, playSessionStart, playStepChange, resumeAudio, setSoundEnabled } from './lib/sound.js'
 import './App.css'
 import './visual-refresh.css'
 import './cloud.css'
@@ -54,10 +54,11 @@ function BodyMap({ counts, onSelect, activeZone, onHover, golden }) {
     onPointerLeave: () => onHover(null),
     onFocus: () => onHover(id),
     onBlur: () => onHover(null),
-    onClick: () => { onHover(id); onSelect(id) },
+    onClick: () => { resumeAudio(); onHover(id); onSelect(id) },
     onKeyDown: (event) => {
       if (event.key === 'Enter' || event.key === ' ') {
         event.preventDefault()
+        resumeAudio()
         onHover(id)
         onSelect(id)
       }
@@ -172,16 +173,20 @@ function App() {
     }
 
     const { data: authListener } = supabase.auth.onAuthStateChange((event, session) => {
-      if (booting || !active) return
+      if (!active) return
       if (!session?.user) {
+        if (booting) return
         setCloudUser(null)
         setCloudStatus('error')
         return
       }
       setCloudUser(session.user)
-      if (event === 'SIGNED_IN' && loadedCloudUser.current !== session.user.id) {
-        loadedCloudUser.current = null
-        void loadProgress(session.user.id)
+      if (!booting && (event === 'SIGNED_IN' || event === 'USER_UPDATED')) {
+        window.setTimeout(() => {
+          if (!active) return
+          loadedCloudUser.current = null
+          void loadProgress(session.user.id)
+        }, 0)
       }
     })
     void startAuth()
@@ -236,12 +241,15 @@ function App() {
     if (typeof Notification !== 'undefined' && Notification.permission === 'granted' && document.hidden) new Notification(title, { body, icon: `${import.meta.env.BASE_URL}pwa-icon.svg` })
   }
   function toggleSound() {
+    resumeAudio()
     const next = !soundOn
     setSoundEnabled(next)
     setSoundOn(next)
     if (next) playStepChange()
   }
   function startSession(zoneId = null, prescribed = null) {
+    resumeAudio()
+    playSessionStart()
     const plan = prescribed || pickExercises(data.counts, data.lastZones)
     if (zoneId) {
       const primary = exercises.filter((item) => item.zone === zoneId)
@@ -313,14 +321,15 @@ function App() {
     setEmailBusy(true)
     setCloudMessage('')
     try {
+      const emailRedirectTo = window.location.origin + window.location.pathname
       if (emailMode === 'link') {
-        const { error } = await supabase.auth.updateUser({ email })
+        const { error } = await supabase.auth.updateUser({ email }, { emailRedirectTo })
         if (error) throw error
-        setCloudMessage('Письмо для подтверждения отправлено. Подтверди адрес — прогресс будет привязан к нему.')
+        setCloudMessage(`Отправили письмо на ${email}. Нажми на кнопку внутри письма — и прогресс закрепится за тобой`)
       } else {
-        const { error } = await supabase.auth.signInWithOtp({ email, options: { shouldCreateUser: false, emailRedirectTo: `${window.location.origin}${window.location.pathname}` } })
+        const { error } = await supabase.auth.signInWithOtp({ email, options: { shouldCreateUser: false, emailRedirectTo } })
         if (error) throw error
-        setCloudMessage('Ссылка для входа отправлена. Открой её на устройстве, где хочешь продолжить.')
+        setCloudMessage(`Отправили письмо на ${email}. Нажми на кнопку внутри письма — и прогресс откроется на этом устройстве`)
       }
     } catch (error) {
       setCloudMessage(error.message || 'Не удалось отправить письмо. Попробуй ещё раз.')
@@ -332,7 +341,7 @@ function App() {
 
     <AnimatePresence mode="wait">
       {screen === 'home' && <motion.div key="home" className="page" initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}>
-        <section className="welcome-card"><div className="welcome-copy"><span className="eyebrow"><Sparkles size={14}/> Время размяться</span><h1>Привет, Аня!<br/><span>Как насчёт разминки?</span></h1><p>Три минуты между делами.</p><button className="primary-button" onClick={() => startSession()}><Play size={16} fill="currentColor"/> Поехали <span className="button-duration">3 мин</span></button><span className="gentle-note"><Heart size={13}/> Упражнения можно делать сидя.</span></div><div className="welcome-figure"><div className="sun-glow"/><Penguin animationType="idle" className="penguin-hero" golden={allZonesDone}/><div className="speech-bubble">{allZonesDone ? <>Все зоны размяты!<span>Отличный день</span></> : <>Пора потянуться?<span>Всего 3 минуты</span></>}</div><span className="sparkle sparkle-one">✳</span><span className="sparkle sparkle-two">✦</span></div></section>
+        <section className="welcome-card"><div className="welcome-copy"><span className="eyebrow"><Sparkles size={14}/> Время размяться</span><h1>Привет, Аня!<br/><span>Как насчёт разминки?</span></h1><p>Три минуты между делами.</p><button className="primary-button" onClick={() => startSession()}><Play size={16} fill="currentColor"/> Поехали <span className="button-duration">3 мин</span></button><span className="gentle-note"><Heart size={13}/> Упражнения можно делать сидя.</span></div><div className="welcome-figure"><div className="sun-glow"/><Penguin animationType="idle" className="penguin-hero" golden={allZonesDone} onPointerDown={resumeAudio} onClick={() => { resumeAudio(); playPenguinClick() }}/><div className="speech-bubble">{allZonesDone ? <>Все зоны размяты!<span>Отличный день</span></> : <>Пора потянуться?<span>Всего 3 минуты</span></>}</div><span className="sparkle sparkle-one">✳</span><span className="sparkle sparkle-two">✦</span></div></section>
 
         <section className="content-grid"><div className="card schedule-card"><div className="card-heading"><div><span className="section-kicker">НАПОМИНАНИЯ</span><h2>План на день</h2></div><span className="soft-tag"><span className="status-dot"/>{activeWindow ? 'День идёт' : 'Вне расписания'}</span></div><p className="card-subtitle">Выбери время для напоминаний.</p><div className="settings-row"><label className="time-control"><span>Начало</span><input aria-label="Начало активного окна" type="time" value={`${String(data.startHour).padStart(2, '0')}:00`} onChange={(e) => updateData('startHour', Number(e.target.value.slice(0, 2)))} /></label><span className="time-dash">—</span><label className="time-control"><span>Конец</span><input aria-label="Конец активного окна" type="time" value={`${String(data.endHour).padStart(2, '0')}:00`} onChange={(e) => updateData('endHour', Number(e.target.value.slice(0, 2)))} /></label><label className="interval-control"><span>Интервал</span><select aria-label="Интервал напоминаний" value={data.interval} onChange={(e) => updateData('interval', Number(e.target.value))}><option value="30">30 минут</option><option value="45">45 минут</option><option value="60">60 минут</option><option value="90">90 минут</option><option value="120">2 часа</option></select></label></div><div className="reminder-box"><div className="reminder-icon"><Timer size={19}/></div><div className="reminder-text"><b>{data.reminders ? (secondsUntil ? `Следующая пауза через ${Math.ceil(secondsUntil / 60)} мин` : 'Пора размяться') : 'Напоминания выключены'}</b><span>{data.reminders ? 'Если сейчас неудобно — отложи.' : 'Нажми на колокольчик, чтобы включить.'}</span></div><button className="text-button" onClick={() => updateData('nextAt', Date.now() + 15 * 60 * 1000)} disabled={!data.reminders}>Отложить 15 мин</button></div><div className="schedule-foot"><span><CalendarClock size={14}/> Напоминания работают, пока приложение открыто</span><span><Clock3 size={14}/>{data.interval} мин</span></div></div>
 
