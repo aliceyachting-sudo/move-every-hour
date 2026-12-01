@@ -1,0 +1,250 @@
+import { useEffect, useRef, useState } from 'react'
+import { AnimatePresence, MotionConfig, motion } from 'framer-motion'
+import { Bell, BellOff, CalendarClock, Check, ChevronLeft, ChevronRight, Clock3, Footprints, Hand, Heart, Pause, Play, RotateCcw, SkipForward, Sparkles, Sun, Timer, Volume2, VolumeX, X } from 'lucide-react'
+import Medal from './components/Medal.jsx'
+import Penguin from './components/Penguin.jsx'
+import { exercises, pickExercises, zones } from './data/exercises.js'
+import { isSoundEnabled, playHourReminder, playSessionComplete, playStepChange, setSoundEnabled } from './utils/sound.js'
+import './App.css'
+import './visual-refresh.css'
+
+const STORAGE_KEY = 'movement-hour-state'
+const today = () => new Date().toLocaleDateString('sv-SE')
+const freshState = () => ({ date: today(), counts: {}, sessions: 0, lastZones: [], reminders: true, startHour: 10, endHour: 21, interval: 60, nextAt: Date.now() + 60 * 60 * 1000 })
+function readState() {
+  try { const saved = JSON.parse(localStorage.getItem(STORAGE_KEY)); return saved?.date === today() ? { ...freshState(), ...saved } : freshState() } catch { return freshState() }
+}
+const formatTime = (seconds) => `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`
+const warmupWord = (count) => count % 10 === 1 && count % 100 !== 11 ? 'разминка' : count % 10 >= 2 && count % 10 <= 4 && (count % 100 < 12 || count % 100 > 14) ? 'разминки' : 'разминок'
+
+function isActiveWindow(time, startHour, endHour) {
+  const date = new Date(time)
+  const minute = date.getHours() * 60 + date.getMinutes()
+  return minute >= startHour * 60 && minute < endHour * 60
+}
+
+function BodyMap({ counts, onSelect, activeZone, onHover, golden }) {
+  const points = {
+    neck: [[110, 121]],
+    shoulders: [[60, 114], [160, 114]],
+    chest: [[110, 144]],
+    lower_back: [[110, 172]],
+    hips: [[70, 166], [150, 166]],
+    knees: [[90, 188], [130, 188]],
+    feet: [[76, 203], [144, 203]],
+    hands_eyes: [[44, 160], [176, 160]],
+  }
+  const markerProps = (id) => ({
+    className: `zone-marker-group ${counts[id] >= 2 ? 'is-amber' : counts[id] === 1 ? 'is-blue' : 'is-neutral'}${activeZone === id ? ' is-active' : ''}`,
+    onPointerEnter: () => onHover(id),
+    onPointerLeave: () => onHover(null),
+    onFocus: () => onHover(id),
+    onBlur: () => onHover(null),
+    onClick: () => { onHover(id); onSelect(id) },
+    onKeyDown: (event) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault()
+        onHover(id)
+        onSelect(id)
+      }
+    },
+    tabIndex: 0,
+    role: 'button',
+    'aria-label': `${zones.find((zone) => zone.id === id)?.label}: ${counts[id] || 0} раз. Открыть упражнения`,
+  })
+
+  const activeLabel = (() => {
+    const spots = points[activeZone]
+    const text = zones.find((zone) => zone.id === activeZone)?.label
+    if (!spots || !text) return null
+    const w = text.length * 5.4 + 16
+    const x = Math.min(Math.max(spots.reduce((sum, [px]) => sum + px, 0) / spots.length, w / 2 + 4), 220 - w / 2 - 4)
+    return { text, w, x, y: Math.min(Math.min(...spots.map(([, py]) => py)) - 18, 222) }
+  })()
+  return <MotionConfig reducedMotion="always">
+    <Penguin className={`body-map${golden ? ' is-golden' : ''}`} animationType="idle" golden={golden}>
+      <g className={`zone-markers${activeZone ? ' has-active' : ''}`}>
+        {Object.entries(points).flatMap(([id, locations]) => locations.map(([cx, cy], index) => (
+          <g key={`${id}-${index}`} {...markerProps(id)} transform={`translate(${cx} ${cy})`}>
+            <circle className="marker-hit-area" r="12" />
+            <circle className="marker-glow" r="10" />
+            <circle className="marker-core" r="4.5" />
+          </g>
+        )))}
+        {activeLabel && <g className="zone-tooltip" pointerEvents="none" transform={`translate(${activeLabel.x} ${activeLabel.y})`}>
+          <rect x={-activeLabel.w / 2} y="-9" width={activeLabel.w} height="18" rx="9" />
+          <text textAnchor="middle" y="3.5">{activeLabel.text}</text>
+        </g>}
+      </g>
+    </Penguin>
+  </MotionConfig>
+}
+function App() {
+  const [data, setData] = useState(readState)
+  const [screen, setScreen] = useState('home')
+  const [debugExerciseId, setDebugExerciseId] = useState(exercises[0].id)
+  const [session, setSession] = useState(null)
+  const [completedZones, setCompletedZones] = useState([])
+  const [remaining, setRemaining] = useState(90)
+  const [paused, setPaused] = useState(false)
+  const [toast, setToast] = useState('')
+  const [selectedZone, setSelectedZone] = useState(null)
+  const [hoveredZone, setHoveredZone] = useState(null)
+  const [now, setNow] = useState(Date.now())
+  const [allDoneAtStart, setAllDoneAtStart] = useState(false)
+  const [soundOn, setSoundOn] = useState(isSoundEnabled)
+  const latest = useRef({})
+  const activeWindow = isActiveWindow(now, data.startHour, data.endHour)
+  useEffect(() => { localStorage.setItem(STORAGE_KEY, JSON.stringify(data)) }, [data])
+  // Свежие значения для колбэков таймеров: сами интервалы при этом не пересоздаются.
+  useEffect(() => { latest.current = { data, screen, session, remaining, advanceExercise } })
+  // Раз в секунду: обновляем «сейчас», сбрасываем день и напоминаем о разминке — всё в колбэке таймера.
+  useEffect(() => {
+    const id = setInterval(() => {
+      const current = latest.current
+      const time = Date.now()
+      setNow(time)
+      if (current.data.date !== today()) { setData(freshState()); return }
+      if (!current.data.reminders || current.screen === 'active' || time < current.data.nextAt || !isActiveWindow(time, current.data.startHour, current.data.endHour)) return
+      notify('Пора размяться', 'Встаньте и разомните плечи.')
+      playHourReminder()
+      setToast('Пора размяться')
+      setData((prev) => ({ ...prev, nextAt: time + prev.interval * 60 * 1000 }))
+    }, 1000)
+    return () => clearInterval(id)
+  }, [])
+  useEffect(() => { if (!toast) return; const timeout = setTimeout(() => setToast(''), 3500); return () => clearTimeout(timeout) }, [toast])
+  // Таймер упражнения: по достижении нуля переходим дальше прямо в колбэке интервала.
+  const exerciseRunning = Boolean(session) && !paused
+  useEffect(() => {
+    if (!exerciseRunning) return
+    const timer = setInterval(() => {
+      const current = latest.current
+      if (current.remaining <= 1) { setRemaining(0); current.advanceExercise(true) } else setRemaining(current.remaining - 1)
+    }, 1000)
+    return () => clearInterval(timer)
+  }, [exerciseRunning])
+
+  function notify(title, body) {
+    if (typeof Notification !== 'undefined' && Notification.permission === 'granted' && document.hidden) new Notification(title, { body, icon: `${import.meta.env.BASE_URL}pwa-icon.svg` })
+  }
+  function toggleSound() {
+    const next = !soundOn
+    setSoundEnabled(next)
+    setSoundOn(next)
+    if (next) playStepChange()
+  }
+  function startSession(zoneId = null, prescribed = null) {
+    const plan = prescribed || pickExercises(data.counts, data.lastZones)
+    if (zoneId) {
+      const primary = exercises.filter((item) => item.zone === zoneId)
+      const first = primary[Math.floor(Math.random() * primary.length)]
+      const otherZones = zones.filter((z) => z.id !== zoneId).sort((a, b) => (data.counts[a.id] || 0) - (data.counts[b.id] || 0))
+      const secondZone = otherZones[0]
+      const secondChoices = exercises.filter((item) => item.zone === secondZone.id)
+      setSession([first, secondChoices[Math.floor(Math.random() * secondChoices.length)]])
+    } else setSession(plan)
+    setAllDoneAtStart(allZonesDone)
+    setAllDoneAtStart(allZonesDone); setCompletedZones([]); setRemaining(90); setPaused(false); setSelectedZone(null); setScreen('active')
+  }
+  function advanceExercise(completed = false) {
+    if (!session) return
+    const currentExercise = session[0]
+    const nextCompletedZones = completed ? [...completedZones, currentExercise.zone] : completedZones
+
+    if (completed) {
+      setCompletedZones(nextCompletedZones)
+      setData((prev) => ({
+        ...prev,
+        counts: { ...prev.counts, [currentExercise.zone]: (prev.counts[currentExercise.zone] || 0) + 1 },
+        sessions: session.length === 1 && nextCompletedZones.length === 2 ? prev.sessions + 1 : prev.sessions,
+        lastZones: session.length === 1 ? nextCompletedZones : prev.lastZones,
+        nextAt: session.length === 1 ? Date.now() + prev.interval * 60 * 1000 : prev.nextAt,
+      }))
+    }
+
+    if (session.length === 2) {
+      playStepChange()
+      setSession((items) => items.slice(1))
+      setRemaining(90)
+      return
+    }
+
+    if (!completed && nextCompletedZones.length > 0) {
+      setData((prev) => ({ ...prev, lastZones: nextCompletedZones }))
+    }
+    if (completed) playSessionComplete()
+    const justClosedAll = completed && !allDoneAtStart && zones.every((zone) => zone.id === currentExercise.zone || (data.counts[zone.id] || 0) >= 1)
+    setSession(null)
+    if (justClosedAll) { setScreen('reward'); return }
+    setScreen('home')
+    setToast(completed ? 'Отлично размялись!' : 'Разминка завершена.')
+  }
+  const allZonesDone = zones.every((zone) => (data.counts[zone.id] || 0) >= 1)
+  const activeExercise = session?.[0]
+  const debugExercise = exercises.find((exercise) => exercise.id === debugExerciseId) || exercises[0]
+  const secondsUntil = Math.max(0, Math.ceil((data.nextAt - now) / 1000))
+  const dateLabel = new Intl.DateTimeFormat('ru-RU', { weekday: 'long', day: 'numeric', month: 'long' }).format(new Date())
+
+  async function enableNotifications() {
+    if (typeof Notification === 'undefined') { setToast('Уведомления в этом браузере недоступны'); return }
+    const permission = await Notification.requestPermission()
+    setData((current) => ({ ...current, reminders: permission === 'granted' }))
+    setToast(permission === 'granted' ? 'Напоминания включены' : 'Разрешение на уведомления не получено')
+  }
+  function updateData(key, value) { setData((current) => ({ ...current, [key]: value, nextAt: key === 'interval' ? Date.now() + Number(value) * 60000 : key === 'nextAt' ? value : current.nextAt })) }
+
+  return <main className="app-shell">
+    <header className="topbar"><a className="brand" href="#home" onClick={(event) => { event.preventDefault(); setScreen('home') }}><span className="brand-mark">🐧</span><span>Движение каждый час</span></a>{import.meta.env.DEV && screen === 'home' && <button className="dev-tool-button" onClick={() => setScreen('animations')}>Все движения</button>}<div className="topbar-right"><span className="date-label"><Sun size={15}/>{dateLabel}</span><button className="icon-button" aria-label={soundOn ? 'Выключить звук' : 'Включить звук'} aria-pressed={soundOn} onClick={toggleSound}>{soundOn ? <Volume2 size={18}/> : <VolumeX size={18}/>}</button><button className="icon-button" aria-label="Уведомления" onClick={enableNotifications}>{data.reminders ? <Bell size={18}/> : <BellOff size={18}/>}</button><div className="avatar">А</div></div></header>
+
+    <AnimatePresence mode="wait">
+      {screen === 'home' && <motion.div key="home" className="page" initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}>
+        <section className="welcome-card"><div className="welcome-copy"><span className="eyebrow"><Sparkles size={14}/> Время размяться</span><h1>Привет, Аня!<br/><span>Как насчёт разминки?</span></h1><p>Три минуты между делами.</p><button className="primary-button" onClick={() => startSession()}><Play size={16} fill="currentColor"/> Поехали <span className="button-duration">3 мин</span></button><span className="gentle-note"><Heart size={13}/> Упражнения можно делать сидя.</span></div><div className="welcome-figure"><div className="sun-glow"/><Penguin animationType="idle" className="penguin-hero" golden={allZonesDone}/><div className="speech-bubble">{allZonesDone ? <>Все зоны размяты!<span>Отличный день</span></> : <>Пора потянуться?<span>Всего 3 минуты</span></>}</div><span className="sparkle sparkle-one">✳</span><span className="sparkle sparkle-two">✦</span></div></section>
+
+        <section className="content-grid"><div className="card schedule-card"><div className="card-heading"><div><span className="section-kicker">НАПОМИНАНИЯ</span><h2>План на день</h2></div><span className="soft-tag"><span className="status-dot"/>{activeWindow ? 'День идёт' : 'Вне расписания'}</span></div><p className="card-subtitle">Выбери время для напоминаний.</p><div className="settings-row"><label className="time-control"><span>Начало</span><input aria-label="Начало активного окна" type="time" value={`${String(data.startHour).padStart(2, '0')}:00`} onChange={(e) => updateData('startHour', Number(e.target.value.slice(0, 2)))} /></label><span className="time-dash">—</span><label className="time-control"><span>Конец</span><input aria-label="Конец активного окна" type="time" value={`${String(data.endHour).padStart(2, '0')}:00`} onChange={(e) => updateData('endHour', Number(e.target.value.slice(0, 2)))} /></label><label className="interval-control"><span>Интервал</span><select aria-label="Интервал напоминаний" value={data.interval} onChange={(e) => updateData('interval', Number(e.target.value))}><option value="30">30 минут</option><option value="45">45 минут</option><option value="60">60 минут</option><option value="90">90 минут</option><option value="120">2 часа</option></select></label></div><div className="reminder-box"><div className="reminder-icon"><Timer size={19}/></div><div className="reminder-text"><b>{data.reminders ? (secondsUntil ? `Следующая пауза через ${Math.ceil(secondsUntil / 60)} мин` : 'Пора размяться') : 'Напоминания выключены'}</b><span>{data.reminders ? 'Если сейчас неудобно — отложи.' : 'Нажми на колокольчик, чтобы включить.'}</span></div><button className="text-button" onClick={() => updateData('nextAt', Date.now() + 15 * 60 * 1000)} disabled={!data.reminders}>Отложить 15 мин</button></div><div className="schedule-foot"><span><CalendarClock size={14}/> Напоминания работают, пока приложение открыто</span><span><Clock3 size={14}/>{data.interval} мин</span></div></div>
+
+        <div className="card today-card"><div className="card-heading"><h2>Сегодня: {data.sessions} {warmupWord(data.sessions)}</h2><button className="round-link" onClick={() => setScreen('map')} aria-label="Открыть карту"><ChevronRight size={17}/></button></div><p className="stat-caption">{data.reminders ? `Следующая пауза: ${secondsUntil ? `через ${Math.ceil(secondsUntil / 60)} мин` : 'сейчас'}` : 'Напоминания выключены'}</p><button className="map-link" onClick={() => setScreen('map')}><Footprints size={15}/> Карта тела <ChevronRight size={14}/></button></div></section>
+
+        <section className="bottom-note"><div className="note-icon">☁️</div><div><b>Разомнись в перерыве.</b><span>Пауза займёт три минуты.</span></div><div className="note-decoration">✧</div></section>
+      </motion.div>}
+
+      {import.meta.env.DEV && screen === 'animations' && <motion.div key="animations" className="page animation-page" initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}>
+        <section className="animation-preview-sticky">
+          <button className="back-button" onClick={() => setScreen('home')}><ChevronLeft size={17}/> На главную</button>
+          <div className="animation-preview-card">
+            <div className="animation-preview-figure"><Penguin animationType={debugExercise.animationType} className="animation-preview-penguin"/></div>
+            <div className="animation-preview-copy">
+              <span className="section-kicker">ПРОВЕРКА ДВИЖЕНИЙ · {debugExercise.zoneLabel.toUpperCase()}</span>
+              <h1>{debugExercise.title}</h1>
+              <code>{debugExercise.animationType}</code>
+              <p>{debugExercise.instruction}</p>
+            </div>
+          </div>
+        </section>
+        <div className="animation-groups">
+          {zones.map((zone) => <section className="animation-zone-group" key={zone.id}>
+            <div className="animation-zone-heading"><h2>{zone.label}</h2><span>{exercises.filter((exercise) => exercise.zone === zone.id).length} упражнения</span></div>
+            <div className="animation-exercise-list">
+              {exercises.filter((exercise) => exercise.zone === zone.id).map((exercise) => <button className={`animation-exercise${debugExercise.id === exercise.id ? ' is-selected' : ''}`} key={exercise.id} onClick={() => setDebugExerciseId(exercise.id)}>
+                <span><b>{exercise.title}</b><small>{exercise.animationType}</small></span><span className="animation-exercise-duration">{exercise.duration} сек</span>
+              </button>)}
+            </div>
+          </section>)}
+        </div>
+      </motion.div>}
+
+      {screen === 'active' && activeExercise && <motion.div key="active" className="page session-page" initial={{ opacity: 0, scale: .98 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0, scale: .98 }}><button className="back-button" onClick={() => { setSession(null); setScreen('home') }}><ChevronLeft size={17}/> На главную</button><section className="session-card"><div className="session-topline"><span className="soft-tag"><span className="status-dot"/> Трёхминутка</span><span className="session-topline-right"><button className="icon-button sound-toggle" aria-label={soundOn ? 'Выключить звук' : 'Включить звук'} aria-pressed={soundOn} onClick={toggleSound}>{soundOn ? <Volume2 size={16}/> : <VolumeX size={16}/>}</button><span className="session-step">УПРАЖНЕНИЕ {session.length === 2 ? '1' : '2'} ИЗ 2</span></span></div><div className="session-body"><div className="session-visual"><div className="timer-ring" style={{ '--progress': `${(remaining / 90) * 360}deg` }}><div className="timer-inner"><span>{formatTime(remaining)}</span><small>осталось</small></div></div><Penguin animationType={activeExercise.animationType} className="penguin-session" golden={allZonesDone}/><span className="session-ground"/></div><div className="session-instructions"><span className="section-kicker">{activeExercise.zoneLabel.toUpperCase()}</span><h1>{activeExercise.title}</h1><p>{activeExercise.instruction}</p><div className="session-progress"><span className="done-segment"/><span className={session.length === 1 ? 'done-segment' : ''}/></div><div className="session-controls"><button className="primary-button control-pause" onClick={() => setPaused(!paused)}>{paused ? <Play size={17} fill="currentColor"/> : <Pause size={17} fill="currentColor"/>}{paused ? 'Продолжить' : 'Пауза'}</button><button className="replace-button" onClick={() => { const sameZone = exercises.filter((item) => item.zone === activeExercise.zone && item.id !== activeExercise.id); const replacement = sameZone[Math.floor(Math.random() * sameZone.length)]; setSession((items) => [replacement, ...items.slice(1)]); setRemaining(90) }}><RotateCcw size={15}/> Заменить</button><button className="skip-button" onClick={advanceExercise}><SkipForward size={15}/> Пропустить</button></div><span className="gentle-note session-note"><Heart size={13}/> Остановись, если появится боль.</span></div></div></section></motion.div>}
+
+      {screen === 'reward' && <motion.div key="reward" className="page reward-page" initial={{ opacity: 0, scale: .97 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0 }}><section className="reward-card"><div className="reward-figure"><Medal className="reward-medal"/><Penguin animationType="idle" className="penguin-reward" golden/></div><span className="eyebrow"><Sparkles size={14}/> награда дня</span><h1>Поздравляем!</h1><p>Все 8 зон размяты за сегодня.</p><p className="reward-title">Награда — Золотая медаль дня</p><div className="reward-actions"><button className="primary-button" onClick={() => setScreen('map')}><Footprints size={16}/> Открыть карту тела</button><button className="text-button" onClick={() => setScreen('home')}>На главную</button></div></section></motion.div>}
+
+      {screen === 'map' && <motion.div key="map" className="page map-page" initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}><button className="back-button" onClick={() => setScreen('home')}><ChevronLeft size={17}/> На главную</button><section className="map-header"><div><span className="eyebrow"><Heart size={14}/> карта тела</span><h1>Что размяли сегодня</h1></div><div className="map-legend"><span><i className="legend-dot neutral"/> 0 раз</span><span><i className="legend-dot blue"/> 1 раз</span><span><i className="legend-dot amber"/> 2+ раза</span></div></section><section className="body-card"><div className="body-figure-wrap"><BodyMap golden={allZonesDone} counts={data.counts} activeZone={hoveredZone} onHover={setHoveredZone} onSelect={(id) => setSelectedZone(id)}/><div className="body-hint"><span>☝️</span> Нажми на любую зону, чтобы размять именно её</div></div><div className="zone-list">{zones.map((zone) => <button className={`zone-row${hoveredZone === zone.id ? ' is-active' : ''}`} key={zone.id} onMouseEnter={() => setHoveredZone(zone.id)} onMouseLeave={() => setHoveredZone(null)} onFocus={() => setHoveredZone(zone.id)} onBlur={() => setHoveredZone(null)} onClick={() => setSelectedZone(zone.id)}><span className="zone-color" style={{ background: (data.counts[zone.id] || 0) >= 2 ? '#F59E0B' : data.counts[zone.id] ? '#38BDF8' : '#e8edf0' }}/><span>{zone.label}</span><span className="zone-count">{data.counts[zone.id] || '—'}</span><ChevronRight size={15}/></button>)}</div></section><div className="map-footnote"><Sparkles size={15}/> Карта обновляется каждый день.</div></motion.div>}
+    </AnimatePresence>
+
+    <footer className="footer"><span>Движение каждый час</span><span>Разомнись и возвращайся к делам.</span></footer>
+
+    <AnimatePresence>{selectedZone && <motion.div className="modal-backdrop" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onMouseDown={(e) => { if (e.target === e.currentTarget) setSelectedZone(null) }}><motion.div className="zone-modal" initial={{ y: 20, opacity: 0, scale: .97 }} animate={{ y: 0, opacity: 1, scale: 1 }} exit={{ y: 12, opacity: 0 }} role="dialog" aria-modal="true"><button className="modal-close icon-button" onClick={() => setSelectedZone(null)} aria-label="Закрыть"><X size={18}/></button><div className="modal-icon"><Hand size={22}/></div><span className="section-kicker">ЗОНА</span><h2>{zones.find((z) => z.id === selectedZone)?.label}</h2><p>Запустить разминку для этой зоны? Она займёт 3 минуты.</p><button className="primary-button modal-action" onClick={() => startSession(selectedZone)}><Play size={16} fill="currentColor"/> Поехали <span className="button-duration">3 мин</span></button></motion.div></motion.div>}</AnimatePresence>
+    <AnimatePresence>{toast && <motion.div className="toast" initial={{ opacity: 0, y: 15 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 10 }}><Check size={16}/>{toast}</motion.div>}</AnimatePresence>
+  </main>
+}
+
+export default App
