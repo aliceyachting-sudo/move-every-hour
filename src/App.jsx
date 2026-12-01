@@ -12,7 +12,7 @@ import './cloud.css'
 
 const STORAGE_KEY = 'movement-hour-state'
 const today = () => new Date().toLocaleDateString('sv-SE')
-const freshState = () => ({ date: today(), counts: {}, sessions: 0, lastZones: [], streakCount: 0, lastActiveDate: null, achievements: [], reminders: true, startHour: 10, endHour: 21, interval: 60, nextAt: Date.now() + 60 * 60 * 1000 })
+const freshState = () => ({ date: today(), counts: {}, sessions: 0, lastZones: [], streakCount: 0, lastActiveDate: null, achievements: [], displayName: '', reminders: true, startHour: 10, endHour: 21, interval: 60, nextAt: Date.now() + 60 * 60 * 1000 })
 function resetDailyState(previous) {
   return { ...previous, date: today(), counts: {}, sessions: 0, lastZones: [], nextAt: Date.now() + previous.interval * 60 * 1000 }
 }
@@ -108,6 +108,9 @@ function App() {
   const [now, setNow] = useState(Date.now())
   const [allDoneAtStart, setAllDoneAtStart] = useState(false)
   const [soundOn, setSoundOn] = useState(isSoundEnabled)
+  const [displayNameDraft, setDisplayNameDraft] = useState(data.displayName || '')
+  const [profileMessage, setProfileMessage] = useState('')
+  const [showCompletionMessage, setShowCompletionMessage] = useState(false)
   const [cloudStatus, setCloudStatus] = useState(cloudConfigured ? 'connecting' : 'local')
   const [cloudUser, setCloudUser] = useState(null)
   const [cloudMessage, setCloudMessage] = useState('')
@@ -118,6 +121,9 @@ function App() {
   const loadedCloudUser = useRef(null)
   const latest = useRef({})
   const activeWindow = isActiveWindow(now, data.startHour, data.endHour)
+  const displayName = data.displayName?.trim() || ''
+  const greetingName = displayName || 'Друг пингвина'
+  const praiseName = displayName || 'друг пингвина'
   useEffect(() => { localStorage.setItem(STORAGE_KEY, JSON.stringify(data)) }, [data])
   useEffect(() => {
     if (!supabase) return undefined
@@ -127,7 +133,7 @@ function App() {
     async function loadProgress(userId) {
       if (!active || loadedCloudUser.current === userId) return
       setCloudStatus('loading')
-      const { data: row, error } = await supabase.from('user_progress').select('user_id, streak_count, last_active_date, completed_zones, achievements').eq('user_id', userId).maybeSingle()
+      const { data: row, error } = await supabase.from('user_progress').select('user_id, streak_count, last_active_date, completed_zones, achievements, display_name').eq('user_id', userId).maybeSingle()
       if (!active) return
       if (error) {
         setCloudStatus('error')
@@ -143,6 +149,7 @@ function App() {
           streakCount: Math.max(prev.streakCount || 0, Number(row.streak_count) || 0),
           lastActiveDate: [prev.lastActiveDate, row.last_active_date].filter(Boolean).sort().at(-1) || null,
           achievements: mergeAchievements(prev.achievements, row.achievements),
+          displayName: row.display_name == null ? prev.displayName || '' : row.display_name.trim(),
         }))
       }
       loadedCloudUser.current = userId
@@ -200,6 +207,7 @@ function App() {
       last_active_date: data.lastActiveDate,
       completed_zones: data.date === today() ? data.counts : {},
       achievements: data.achievements || [],
+      display_name: data.displayName || '',
     }
     supabase.from('user_progress').upsert(row, { onConflict: 'user_id' }).then(({ error }) => {
       if (error) {
@@ -226,6 +234,11 @@ function App() {
     return () => clearInterval(id)
   }, [])
   useEffect(() => { if (!toast) return; const timeout = setTimeout(() => setToast(''), 3500); return () => clearTimeout(timeout) }, [toast])
+  useEffect(() => {
+    if (!showCompletionMessage) return undefined
+    const timeout = setTimeout(() => setShowCompletionMessage(false), 6000)
+    return () => clearTimeout(timeout)
+  }, [showCompletionMessage])
   // Таймер упражнения: по достижении нуля переходим дальше прямо в колбэке интервала.
   const exerciseRunning = Boolean(session) && !paused
   useEffect(() => {
@@ -250,6 +263,7 @@ function App() {
   function startSession(zoneId = null, prescribed = null) {
     resumeAudio()
     playSessionStart()
+    setShowCompletionMessage(false)
     const plan = prescribed || pickExercises(data.counts, data.lastZones)
     if (zoneId) {
       const primary = exercises.filter((item) => item.zone === zoneId)
@@ -298,7 +312,9 @@ function App() {
     setSession(null)
     if (justClosedAll) { setScreen('reward'); return }
     setScreen('home')
-    setToast(completed ? 'Отлично размялись!' : 'Разминка завершена.')
+    const sessionHadMovement = nextCompletedZones.length > 0
+    if (sessionHadMovement) setShowCompletionMessage(true)
+    setToast(sessionHadMovement ? `Отлично размялись, ${praiseName}!` : 'Разминка завершена.')
   }
   const allZonesDone = zones.every((zone) => (data.counts[zone.id] || 0) >= 1)
   const activeExercise = session?.[0]
@@ -313,6 +329,36 @@ function App() {
     setToast(permission === 'granted' ? 'Напоминания включены' : 'Разрешение на уведомления не получено')
   }
   function updateData(key, value) { setData((current) => ({ ...current, [key]: value, nextAt: key === 'interval' ? Date.now() + Number(value) * 60000 : key === 'nextAt' ? value : current.nextAt })) }
+  function openProfile() {
+    setDisplayNameDraft(data.displayName || '')
+    setProfileMessage('')
+    setCloudMessage('')
+    setCloudEmail('')
+    setEmailMode('link')
+    setCloudModal(true)
+  }
+  async function saveDisplayName(event) {
+    event.preventDefault()
+    const name = displayNameDraft.trim().slice(0, 40)
+    setData((prev) => ({ ...prev, displayName: name }))
+    setProfileMessage('Имя сохранено на устройстве.')
+
+    if (!supabase || !cloudUser?.id || cloudStatus !== 'ready') return
+    try {
+      const { error } = await supabase.from('user_progress').upsert({
+        user_id: cloudUser.id,
+        streak_count: data.streakCount || 0,
+        last_active_date: data.lastActiveDate,
+        completed_zones: data.date === today() ? data.counts : {},
+        achievements: data.achievements || [],
+        display_name: name,
+      }, { onConflict: 'user_id' })
+      if (error) setProfileMessage('Имя сохранено на устройстве, но не удалось отправить его в облако.')
+      else setProfileMessage('Имя сохранено на устройстве и в облаке.')
+    } catch {
+      setProfileMessage('Имя сохранено на устройстве, но не удалось отправить его в облако.')
+    }
+  }
   async function submitCloudEmail(event) {
     event.preventDefault()
     if (!supabase) { setCloudMessage('Подключение к облаку не настроено. Проверь .env и переменные сборки GitHub Pages.'); return }
@@ -337,15 +383,15 @@ function App() {
   }
 
   return <main className="app-shell">
-    <header className="topbar"><a className="brand" href="#home" onClick={(event) => { event.preventDefault(); setScreen('home') }}><span className="brand-mark">🐧</span><span>Движение каждый час</span></a>{import.meta.env.DEV && screen === 'home' && <button className="dev-tool-button" onClick={() => setScreen('animations')}>Все движения</button>}<div className="topbar-right"><span className="date-label"><Sun size={15}/>{dateLabel}</span><button className="icon-button" aria-label={soundOn ? 'Выключить звук' : 'Включить звук'} aria-pressed={soundOn} onClick={toggleSound}>{soundOn ? <Volume2 size={18}/> : <VolumeX size={18}/>}</button><button className="icon-button" aria-label="Уведомления" onClick={enableNotifications}>{data.reminders ? <Bell size={18}/> : <BellOff size={18}/>}</button><div className="avatar">А</div></div></header>
+    <header className="topbar"><a className="brand" href="#home" onClick={(event) => { event.preventDefault(); setScreen('home') }}><span className="brand-mark">🐧</span><span>Движение каждый час</span></a>{import.meta.env.DEV && screen === 'home' && <button className="dev-tool-button" onClick={() => setScreen('animations')}>Все движения</button>}<div className="topbar-right"><span className="date-label"><Sun size={15}/>{dateLabel}</span><button className="icon-button" aria-label={soundOn ? 'Выключить звук' : 'Включить звук'} aria-pressed={soundOn} onClick={toggleSound}>{soundOn ? <Volume2 size={18}/> : <VolumeX size={18}/>}</button><button className="icon-button" aria-label="Уведомления" onClick={enableNotifications}>{data.reminders ? <Bell size={18}/> : <BellOff size={18}/>}</button><button className="avatar" aria-label="Открыть профиль" onClick={openProfile}>{displayName ? displayName[0].toLocaleUpperCase("ru-RU") : "🐧"}</button></div></header>
 
     <AnimatePresence mode="wait">
       {screen === 'home' && <motion.div key="home" className="page" initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}>
-        <section className="welcome-card"><div className="welcome-copy"><span className="eyebrow"><Sparkles size={14}/> Время размяться</span><h1>Привет, Аня!<br/><span>Как насчёт разминки?</span></h1><p>Три минуты между делами.</p><button className="primary-button" onClick={() => startSession()}><Play size={16} fill="currentColor"/> Поехали <span className="button-duration">3 мин</span></button><span className="gentle-note"><Heart size={13}/> Упражнения можно делать сидя.</span></div><div className="welcome-figure"><div className="sun-glow"/><Penguin animationType="idle" className="penguin-hero" golden={allZonesDone} onPointerDown={resumeAudio} onClick={() => { resumeAudio(); playPenguinClick() }}/><div className="speech-bubble">{allZonesDone ? <>Все зоны размяты!<span>Отличный день</span></> : <>Пора потянуться?<span>Всего 3 минуты</span></>}</div><span className="sparkle sparkle-one">✳</span><span className="sparkle sparkle-two">✦</span></div></section>
+        <section className="welcome-card"><div className="welcome-copy"><span className="eyebrow"><Sparkles size={14}/> Время размяться</span><h1>Привет, {greetingName}!<br/><span>Как насчёт разминки?</span></h1><p>Три минуты между делами.</p><button className="primary-button" onClick={() => startSession()}><Play size={16} fill="currentColor"/> Поехали <span className="button-duration">3 мин</span></button><span className="gentle-note"><Heart size={13}/> Упражнения можно делать сидя.</span></div><div className="welcome-figure"><div className="sun-glow"/><Penguin animationType="idle" className="penguin-hero" golden={allZonesDone} onPointerDown={resumeAudio} onClick={() => { resumeAudio(); playPenguinClick() }}/><div className="speech-bubble">{showCompletionMessage ? <>Отлично, {praiseName}!<span>Размялись</span></> : allZonesDone ? <>Все зоны размяты!<span>Отличный день</span></> : <>Пора потянуться?<span>Всего 3 минуты</span></>}</div><span className="sparkle sparkle-one">✳</span><span className="sparkle sparkle-two">✦</span></div></section>
 
         <section className="content-grid"><div className="card schedule-card"><div className="card-heading"><div><span className="section-kicker">НАПОМИНАНИЯ</span><h2>План на день</h2></div><span className="soft-tag"><span className="status-dot"/>{activeWindow ? 'День идёт' : 'Вне расписания'}</span></div><p className="card-subtitle">Выбери время для напоминаний.</p><div className="settings-row"><label className="time-control"><span>Начало</span><input aria-label="Начало активного окна" type="time" value={`${String(data.startHour).padStart(2, '0')}:00`} onChange={(e) => updateData('startHour', Number(e.target.value.slice(0, 2)))} /></label><span className="time-dash">—</span><label className="time-control"><span>Конец</span><input aria-label="Конец активного окна" type="time" value={`${String(data.endHour).padStart(2, '0')}:00`} onChange={(e) => updateData('endHour', Number(e.target.value.slice(0, 2)))} /></label><label className="interval-control"><span>Интервал</span><select aria-label="Интервал напоминаний" value={data.interval} onChange={(e) => updateData('interval', Number(e.target.value))}><option value="30">30 минут</option><option value="45">45 минут</option><option value="60">60 минут</option><option value="90">90 минут</option><option value="120">2 часа</option></select></label></div><div className="reminder-box"><div className="reminder-icon"><Timer size={19}/></div><div className="reminder-text"><b>{data.reminders ? (secondsUntil ? `Следующая пауза через ${Math.ceil(secondsUntil / 60)} мин` : 'Пора размяться') : 'Напоминания выключены'}</b><span>{data.reminders ? 'Если сейчас неудобно — отложи.' : 'Нажми на колокольчик, чтобы включить.'}</span></div><button className="text-button" onClick={() => updateData('nextAt', Date.now() + 15 * 60 * 1000)} disabled={!data.reminders}>Отложить 15 мин</button></div><div className="schedule-foot"><span><CalendarClock size={14}/> Напоминания работают, пока приложение открыто</span><span><Clock3 size={14}/>{data.interval} мин</span></div></div>
 
-        <div className="card today-card"><div className="card-heading"><h2>Сегодня: {data.sessions} {warmupWord(data.sessions)}</h2><button className="round-link" onClick={() => setScreen('map')} aria-label="Открыть карту"><ChevronRight size={17}/></button></div><p className="stat-caption">{data.reminders ? `Следующая пауза: ${secondsUntil ? `через ${Math.ceil(secondsUntil / 60)} мин` : 'сейчас'}` : 'Напоминания выключены'}</p><div className="cloud-progress"><span>{cloudStatus === 'ready' ? `Облако подключено${cloudUser?.email ? ` · ${cloudUser.email}` : ''}` : cloudStatus === 'connecting' || cloudStatus === 'loading' ? 'Подключаем облако…' : cloudStatus === 'local' ? 'Прогресс сохранён на устройстве' : 'Облако пока недоступно'}</span><button className="map-link" onClick={() => { setCloudMessage(''); setCloudEmail(''); setEmailMode('link'); setCloudModal(true) }}>Сохранить прогресс в облако</button></div><button className="map-link" onClick={() => setScreen('map')}><Footprints size={15}/> Карта тела <ChevronRight size={14}/></button></div></section>
+        <div className="card today-card"><div className="card-heading"><h2>Сегодня: {data.sessions} {warmupWord(data.sessions)}</h2><button className="round-link" onClick={() => setScreen('map')} aria-label="Открыть карту"><ChevronRight size={17}/></button></div><p className="stat-caption">{data.reminders ? `Следующая пауза: ${secondsUntil ? `через ${Math.ceil(secondsUntil / 60)} мин` : 'сейчас'}` : 'Напоминания выключены'}</p><div className="cloud-progress"><span>{cloudStatus === 'ready' ? `Облако подключено · ${displayName || 'Друг пингвина'}` : cloudStatus === 'connecting' || cloudStatus === 'loading' ? 'Подключаем облако…' : cloudStatus === 'local' ? 'Прогресс сохранён на устройстве' : 'Облако пока недоступно'}</span><button className="map-link" onClick={openProfile}>Сохранить прогресс в облако</button></div><button className="map-link" onClick={() => setScreen('map')}><Footprints size={15}/> Карта тела <ChevronRight size={14}/></button></div></section>
 
         <section className="bottom-note"><div className="note-icon">☁️</div><div><b>Разомнись в перерыве.</b><span>Пауза займёт три минуты.</span></div><div className="note-decoration">✧</div></section>
       </motion.div>}
@@ -377,14 +423,14 @@ function App() {
 
       {screen === 'active' && activeExercise && <motion.div key="active" className="page session-page" initial={{ opacity: 0, scale: .98 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0, scale: .98 }}><button className="back-button" onClick={() => { setSession(null); setScreen('home') }}><ChevronLeft size={17}/> На главную</button><section className="session-card"><div className="session-topline"><span className="soft-tag"><span className="status-dot"/> Трёхминутка</span><span className="session-topline-right"><button className="icon-button sound-toggle" aria-label={soundOn ? 'Выключить звук' : 'Включить звук'} aria-pressed={soundOn} onClick={toggleSound}>{soundOn ? <Volume2 size={16}/> : <VolumeX size={16}/>}</button><span className="session-step">УПРАЖНЕНИЕ {session.length === 2 ? '1' : '2'} ИЗ 2</span></span></div><div className="session-body"><div className="session-visual"><div className="timer-ring" style={{ '--progress': `${(remaining / 90) * 360}deg` }}><div className="timer-inner"><span>{formatTime(remaining)}</span><small>осталось</small></div></div><Penguin animationType={activeExercise.animationType} className="penguin-session" golden={allZonesDone}/><span className="session-ground"/></div><div className="session-instructions"><span className="section-kicker">{activeExercise.zoneLabel.toUpperCase()}</span><h1>{activeExercise.title}</h1><p>{activeExercise.instruction}</p><div className="session-progress"><span className="done-segment"/><span className={session.length === 1 ? 'done-segment' : ''}/></div><div className="session-controls"><button className="primary-button control-pause" onClick={() => setPaused(!paused)}>{paused ? <Play size={17} fill="currentColor"/> : <Pause size={17} fill="currentColor"/>}{paused ? 'Продолжить' : 'Пауза'}</button><button className="replace-button" onClick={() => { const sameZone = exercises.filter((item) => item.zone === activeExercise.zone && item.id !== activeExercise.id); const replacement = sameZone[Math.floor(Math.random() * sameZone.length)]; setSession((items) => [replacement, ...items.slice(1)]); setRemaining(90) }}><RotateCcw size={15}/> Заменить</button><button className="skip-button" onClick={advanceExercise}><SkipForward size={15}/> Пропустить</button></div><span className="gentle-note session-note"><Heart size={13}/> Остановись, если появится боль.</span></div></div></section></motion.div>}
 
-      {screen === 'reward' && <motion.div key="reward" className="page reward-page" initial={{ opacity: 0, scale: .97 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0 }}><section className="reward-card"><div className="reward-figure"><Medal className="reward-medal"/><Penguin animationType="idle" className="penguin-reward" golden/></div><span className="eyebrow"><Sparkles size={14}/> награда дня</span><h1>Поздравляем!</h1><p>Все 8 зон размяты за сегодня.</p><p className="reward-title">Награда — Золотая медаль дня</p><div className="reward-actions"><button className="primary-button" onClick={() => setScreen('map')}><Footprints size={16}/> Открыть карту тела</button><button className="text-button" onClick={() => setScreen('home')}>На главную</button></div></section></motion.div>}
+      {screen === 'reward' && <motion.div key="reward" className="page reward-page" initial={{ opacity: 0, scale: .97 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0 }}><section className="reward-card"><div className="reward-figure"><Medal className="reward-medal"/><Penguin animationType="idle" className="penguin-reward" golden/></div><span className="eyebrow"><Sparkles size={14}/> награда дня</span><h1>Поздравляем, {displayName || 'друг пингвина'}!</h1><p>Все 8 зон размяты за сегодня.</p><p className="reward-title">Награда — Золотая медаль дня</p><div className="reward-actions"><button className="primary-button" onClick={() => setScreen('map')}><Footprints size={16}/> Открыть карту тела</button><button className="text-button" onClick={() => setScreen('home')}>На главную</button></div></section></motion.div>}
 
       {screen === 'map' && <motion.div key="map" className="page map-page" initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}><button className="back-button" onClick={() => setScreen('home')}><ChevronLeft size={17}/> На главную</button><section className="map-header"><div><span className="eyebrow"><Heart size={14}/> карта тела</span><h1>Что размяли сегодня</h1></div><div className="map-legend"><span><i className="legend-dot neutral"/> 0 раз</span><span><i className="legend-dot blue"/> 1 раз</span><span><i className="legend-dot amber"/> 2+ раза</span></div></section><section className="body-card"><div className="body-figure-wrap"><BodyMap golden={allZonesDone} counts={data.counts} activeZone={hoveredZone} onHover={setHoveredZone} onSelect={(id) => setSelectedZone(id)}/><div className="body-hint"><span>☝️</span> Нажми на любую зону, чтобы размять именно её</div></div><div className="zone-list">{zones.map((zone) => <button className={`zone-row${hoveredZone === zone.id ? ' is-active' : ''}`} key={zone.id} onMouseEnter={() => setHoveredZone(zone.id)} onMouseLeave={() => setHoveredZone(null)} onFocus={() => setHoveredZone(zone.id)} onBlur={() => setHoveredZone(null)} onClick={() => setSelectedZone(zone.id)}><span className="zone-color" style={{ background: (data.counts[zone.id] || 0) >= 2 ? '#F59E0B' : data.counts[zone.id] ? '#38BDF8' : '#e8edf0' }}/><span>{zone.label}</span><span className="zone-count">{data.counts[zone.id] || '—'}</span><ChevronRight size={15}/></button>)}</div></section><div className="map-footnote"><Sparkles size={15}/> Карта обновляется каждый день.</div></motion.div>}
     </AnimatePresence>
 
     <footer className="footer"><span>Движение каждый час</span><span>Разомнись и возвращайся к делам.</span></footer>
 
-    <AnimatePresence>{cloudModal && <motion.div className="modal-backdrop" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onMouseDown={(event) => { if (event.target === event.currentTarget) setCloudModal(false) }}><motion.div className="zone-modal cloud-modal" initial={{ y: 20, opacity: 0, scale: .97 }} animate={{ y: 0, opacity: 1, scale: 1 }} exit={{ y: 12, opacity: 0 }} role="dialog" aria-modal="true" aria-labelledby="cloud-modal-title"><button className="modal-close icon-button" onClick={() => setCloudModal(false)} aria-label="Закрыть"><X size={18}/></button><div className="modal-icon"><Heart size={22}/></div><span className="section-kicker">ОБЛАЧНОЕ СОХРАНЕНИЕ</span><h2 id="cloud-modal-title">{emailMode === 'link' ? 'Привязать email' : 'Войти по email'}</h2><p>{emailMode === 'link' ? 'Отправим письмо для подтверждения. После этого прогресс можно будет открыть на другом устройстве.' : 'Отправим ссылку для входа в аккаунт с сохранённой серией и наградами.'}</p><form onSubmit={submitCloudEmail}><label className="cloud-email-label" htmlFor="cloud-email">Электронная почта</label><input id="cloud-email" className="cloud-email-input" type="email" autoComplete="email" placeholder="name@example.com" value={cloudEmail} onChange={(event) => setCloudEmail(event.target.value)} required/><button className="primary-button modal-action" type="submit" disabled={emailBusy}>{emailBusy ? 'Отправляем…' : emailMode === 'link' ? 'Отправить письмо' : 'Получить ссылку для входа'}</button></form>{cloudMessage && <p className="cloud-message" role="status">{cloudMessage}</p>}<button className="cloud-mode-switch" onClick={() => { setEmailMode(emailMode === 'link' ? 'signin' : 'link'); setCloudMessage('') }}>{emailMode === 'link' ? 'Уже привязывали email? Войти по ссылке' : 'Нужно привязать текущий прогресс'}</button></motion.div></motion.div>}</AnimatePresence>
+    <AnimatePresence>{cloudModal && <motion.div className="modal-backdrop" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onMouseDown={(event) => { if (event.target === event.currentTarget) setCloudModal(false) }}><motion.div className="zone-modal cloud-modal" initial={{ y: 20, opacity: 0, scale: .97 }} animate={{ y: 0, opacity: 1, scale: 1 }} exit={{ y: 12, opacity: 0 }} role="dialog" aria-modal="true" aria-labelledby="cloud-modal-title"><button className="modal-close icon-button" onClick={() => setCloudModal(false)} aria-label="Закрыть"><X size={18}/></button><div className="modal-icon"><Heart size={22}/></div><span className="section-kicker">ПРОФИЛЬ</span><h2 id="cloud-modal-title">Профиль</h2><form className="display-name-form" onSubmit={saveDisplayName}><label className="cloud-email-label" htmlFor="display-name">Как к тебе обращаться?</label><input id="display-name" className="cloud-email-input" type="text" autoComplete="nickname" maxLength={40} placeholder="Друг пингвина" value={displayNameDraft} onChange={(event) => setDisplayNameDraft(event.target.value)}/><button className="primary-button modal-action" type="submit">Сохранить имя</button></form>{profileMessage && <p className="cloud-message" role="status">{profileMessage}</p>}<div className="profile-divider"/><span className="section-kicker">ЭЛЕКТРОННАЯ ПОЧТА</span><h3 className="cloud-section-title">{emailMode === 'link' ? 'Привязать email' : 'Войти по email'}</h3><p>{emailMode === 'link' ? 'Письмо поможет открыть этот прогресс на другом устройстве.' : 'Отправим ссылку для входа в аккаунт с сохранённой серией и наградами.'}</p><form onSubmit={submitCloudEmail}><label className="cloud-email-label" htmlFor="cloud-email">Электронная почта</label><input id="cloud-email" className="cloud-email-input" type="email" autoComplete="email" placeholder="name@example.com" value={cloudEmail} onChange={(event) => setCloudEmail(event.target.value)} required/><button className="primary-button modal-action" type="submit" disabled={emailBusy}>{emailBusy ? 'Отправляем…' : emailMode === 'link' ? 'Отправить письмо' : 'Получить ссылку для входа'}</button></form>{cloudMessage && <p className="cloud-message" role="status">{cloudMessage}</p>}<button className="cloud-mode-switch" onClick={() => { setEmailMode(emailMode === 'link' ? 'signin' : 'link'); setCloudMessage('') }}>{emailMode === 'link' ? 'Уже привязывали email? Войти по ссылке' : 'Нужно привязать текущий прогресс'}</button></motion.div></motion.div>}</AnimatePresence>
     <AnimatePresence>{selectedZone && <motion.div className="modal-backdrop" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onMouseDown={(e) => { if (e.target === e.currentTarget) setSelectedZone(null) }}><motion.div className="zone-modal" initial={{ y: 20, opacity: 0, scale: .97 }} animate={{ y: 0, opacity: 1, scale: 1 }} exit={{ y: 12, opacity: 0 }} role="dialog" aria-modal="true"><button className="modal-close icon-button" onClick={() => setSelectedZone(null)} aria-label="Закрыть"><X size={18}/></button><div className="modal-icon"><Hand size={22}/></div><span className="section-kicker">ЗОНА</span><h2>{zones.find((z) => z.id === selectedZone)?.label}</h2><p>Запустить разминку для этой зоны? Она займёт 3 минуты.</p><button className="primary-button modal-action" onClick={() => startSession(selectedZone)}><Play size={16} fill="currentColor"/> Поехали <span className="button-duration">3 мин</span></button></motion.div></motion.div>}</AnimatePresence>
     <AnimatePresence>{toast && <motion.div className="toast" initial={{ opacity: 0, y: 15 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 10 }}><Check size={16}/>{toast}</motion.div>}</AnimatePresence>
   </main>

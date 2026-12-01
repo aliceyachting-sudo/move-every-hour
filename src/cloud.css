@@ -8,4 +8,11 @@
 .cloud-modal .modal-action{margin-top:5px}
 .cloud-message{padding:10px 11px;background:#f3f8fa;border-radius:10px;color:#6b8494!important;font-size:10px!important;line-height:1.55!important;margin:12px 0 0!important}
 .cloud-mode-switch{display:block;border:0;background:transparent;color:#7298b1;font-size:10px;padding:14px 0 0;text-align:left}
+.cloud-modal{max-height:calc(100dvh - 40px);overflow-y:auto}
+.avatar{border:0;cursor:pointer;padding:0}
+.display-name-form{margin:0 0 4px}
+.profile-divider{height:1px;background:#edf2f5;margin:16px 0}
+.cloud-section-title{font:700 15px/1.3 Manrope,sans-serif;color:#3b4e5e;margin:5px 0 0}
+.cloud-modal .cloud-section-title+p{font-size:11px;line-height:1.55;color:#8497a4;margin:6px 0 10px}
+.display-name-form .modal-action{align-self:flex-start;width:auto;padding:9px 13px}
 @media(max-width:390px){.cloud-progress .map-link{font-size:9px}}

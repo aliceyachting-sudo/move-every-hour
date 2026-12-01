@@ -6,6 +6,9 @@ create table if not exists public.user_progress (
   achievements jsonb not null default '[]'::jsonb
 );
 
+alter table public.user_progress
+  add column if not exists display_name text;
+
 alter table public.user_progress enable row level security;
 
 drop policy if exists "Users can read their own progress" on public.user_progress;
