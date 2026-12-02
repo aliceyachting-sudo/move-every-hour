@@ -9,6 +9,12 @@ create table if not exists public.user_progress (
 alter table public.user_progress
   add column if not exists display_name text;
 
+alter table public.user_progress
+  add column if not exists settings jsonb not null default '{"mode":"remote","waterEnabled":false,"city":"","lang":"ru"}'::jsonb,
+  add column if not exists pet_dna jsonb not null default '{"palette":"classic","accessory":"none","petName":"Пинго"}'::jsonb,
+  add column if not exists water_sips integer not null default 0,
+  add column if not exists water_date date;
+
 alter table public.user_progress enable row level security;
 
 drop policy if exists "Users can read their own progress" on public.user_progress;
