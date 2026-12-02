@@ -16,9 +16,9 @@ export default defineConfig({
     registerType: 'autoUpdate',
     includeAssets: ['apple-touch-icon.png'],
     manifest: {
-      name: 'Движение каждый час',
-      short_name: 'Двигайся',
-      description: 'Мягкие трёхминутные паузы для заботы о теле',
+      name: 'Пинго (Pingo)',
+      short_name: 'Пинго',
+      description: 'Мягкие паузы для заботы о теле с Пинго',
       theme_color: '#eef6fb',
       background_color: '#eef6fb',
       display: 'standalone',

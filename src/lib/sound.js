@@ -75,3 +75,4 @@ export const playHourReminder = () => play([[523.25, 0, 1.1, 0.075], [659.25, 0.
 export const playStepChange = () => play([[587.33, 0, 0.75, 0.06]])
 export const playSessionComplete = () => play([[523.25, 0, 1.4, 0.07], [659.25, 0.12, 1.5, 0.06], [783.99, 0.24, 1.8, 0.055]])
 export const playPenguinClick = () => play([[880, 0, 0.11, 0.025]])
+export const playWaterSip = () => play([[659.25, 0, 0.16, 0.045], [783.99, 0.11, 0.2, 0.04]])
